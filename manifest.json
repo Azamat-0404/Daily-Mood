@@ -1,0 +1,20 @@
+{
+  "name": "Daily Mood",
+  "short_name": "Daily Mood",
+  "description": "Твоё личное пространство для настроения и записей",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "orientation": "portrait",
+  "background_color": "#FBF8F3",
+  "theme_color": "#A78BC9",
+  "lang": "ru",
+  "icons": [
+    {
+      "src": "/static/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}
