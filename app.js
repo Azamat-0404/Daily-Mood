@@ -1,6 +1,8 @@
 /* =========================================================
-   DAILY MOOD — Vanilla JS SPA (без авторизации)
+   DAILY MOOD — Vanilla JS SPA (localStorage, без раздела Поделиться)
    ========================================================= */
+
+const STORAGE_KEY = 'daily_mood_spa_v1';
 
 const state = {
     settings: null,
@@ -34,7 +36,6 @@ const QUOTES = [
 const NAV = [
     { id: 'home', icon: 'home', label: 'Сегодня', hash: '#/' },
     { id: 'notebook', icon: 'book-open', label: 'Блокнот', hash: '#/notebook' },
-    { id: 'share', icon: 'send', label: 'Поделиться', hash: '#/share' },
     { id: 'calendar', icon: 'calendar-days', label: 'Календарь', hash: '#/calendar' },
     { id: 'stats', icon: 'bar-chart-3', label: 'Статистика', hash: '#/stats' },
     { id: 'settings', icon: 'settings', label: 'Ещё', hash: '#/settings' },
@@ -43,12 +44,42 @@ const NAV = [
 const DEFAULT_SETTINGS = {
     name: '',
     theme: 'light',
-    telegram_enabled: true,
-    notifications_enabled: true,
 };
 
 const $ = (sel, root = document) => root.querySelector(sel);
 const $$ = (sel, root = document) => Array.from(root.querySelectorAll(sel));
+
+/* ========== STORAGE ========== */
+function createDefaultDb() {
+    return {
+        settings: { ...DEFAULT_SETTINGS },
+        moods: [],
+        notebook: [],
+        seq: 1,
+    };
+}
+
+function readDb() {
+    try {
+        const raw = localStorage.getItem(STORAGE_KEY);
+        if (!raw) return createDefaultDb();
+        const parsed = JSON.parse(raw);
+        return {
+            ...createDefaultDb(),
+            ...parsed,
+            settings: { ...DEFAULT_SETTINGS, ...(parsed.settings || {}) },
+            moods: Array.isArray(parsed.moods) ? parsed.moods : [],
+            notebook: Array.isArray(parsed.notebook) ? parsed.notebook : [],
+            seq: Number(parsed.seq) || 1,
+        };
+    } catch {
+        return createDefaultDb();
+    }
+}
+
+function writeDb(db) {
+    localStorage.setItem(STORAGE_KEY, JSON.stringify(db));
+}
 
 /* ========== UTILS ========== */
 function esc(s) {
@@ -75,33 +106,125 @@ function quoteOfDay() {
 function haptic(ms = 10) { if ('vibrate' in navigator) { try { navigator.vibrate(ms); } catch {} } }
 function refreshIcons() { if (window.lucide) window.lucide.createIcons({ nameAttr: 'data-lucide' }); }
 
-/* ========== API ========== */
+/* ========== LOCAL API ========== */
 async function api(path, opts = {}) {
-    const headers = { 'Content-Type': 'application/json', ...(opts.headers || {}) };
-    const res = await fetch(path, { ...opts, headers });
-    if (!res.ok) {
-        const data = await res.json().catch(() => ({}));
-        throw new Error(data.detail || `Ошибка ${res.status}`);
+    const method = (opts.method || 'GET').toUpperCase();
+    const url = new URL(path, window.location.origin);
+    const cleanPath = url.pathname;
+    const body = opts.body ? JSON.parse(opts.body) : {};
+    const db = readDb();
+
+    if (cleanPath === '/api/settings') {
+        if (method === 'GET') return { ...db.settings };
+        if (method === 'PUT' || method === 'PATCH') {
+            db.settings = { ...db.settings, ...body };
+            writeDb(db);
+            return { ...db.settings };
+        }
     }
-    return res.json();
+
+    if (cleanPath === '/api/moods') {
+        if (method === 'GET') {
+            const from_ = url.searchParams.get('from_');
+            const to = url.searchParams.get('to');
+            let list = [...db.moods];
+            if (from_) {
+                const fromTime = new Date(from_).getTime();
+                list = list.filter(m => new Date(m.created_at).getTime() >= fromTime);
+            }
+            if (to) {
+                const toTime = new Date(to).getTime();
+                list = list.filter(m => new Date(m.created_at).getTime() <= toTime);
+            }
+            return list;
+        }
+        if (method === 'POST') {
+            const now = new Date().toISOString();
+            const item = {
+                id: db.seq++,
+                mood: body.mood,
+                note: body.note || '',
+                created_at: now,
+                updated_at: now,
+            };
+            db.moods.unshift(item);
+            writeDb(db);
+            return item;
+        }
+    }
+
+    const moodMatch = cleanPath.match(/^\/api\/moods\/(\d+)$/);
+    if (moodMatch && (method === 'PUT' || method === 'PATCH')) {
+        const id = Number(moodMatch[1]);
+        const item = db.moods.find(m => m.id === id);
+        if (!item) throw new Error('Запись настроения не найдена');
+        item.mood = body.mood ?? item.mood;
+        item.note = body.note !== undefined ? body.note : item.note;
+        item.updated_at = new Date().toISOString();
+        writeDb(db);
+        return item;
+    }
+
+    if (cleanPath === '/api/notebook') {
+        if (method === 'GET') return [...db.notebook];
+        if (method === 'POST') {
+            const now = new Date().toISOString();
+            const item = {
+                id: db.seq++,
+                title: body.title || '',
+                content: body.content || '',
+                created_at: now,
+                updated_at: now,
+            };
+            db.notebook.unshift(item);
+            writeDb(db);
+            return item;
+        }
+    }
+
+    const nbMatch = cleanPath.match(/^\/api\/notebook\/(\d+)$/);
+    if (nbMatch) {
+        const id = Number(nbMatch[1]);
+        if (method === 'PUT' || method === 'PATCH') {
+            const item = db.notebook.find(e => e.id === id);
+            if (!item) throw new Error('Запись не найдена');
+            item.title = body.title !== undefined ? body.title : item.title;
+            item.content = body.content !== undefined ? body.content : item.content;
+            item.updated_at = new Date().toISOString();
+            writeDb(db);
+            return item;
+        }
+        if (method === 'DELETE') {
+            db.notebook = db.notebook.filter(e => e.id !== id);
+            writeDb(db);
+            return { ok: true };
+        }
+    }
+
+    throw new Error(`Неизвестный маршрут: ${method} ${cleanPath}`);
 }
 
 /* ========== TOAST ========== */
 function toast(text, kind = 'ok') {
+    const container = $('#toast-container');
+    if (!container) return;
     const el = document.createElement('div');
     el.className = `toast ${kind}`;
     const icons = { ok: 'check-circle-2', err: 'alert-circle', info: 'info' };
     el.innerHTML = `<i data-lucide="${icons[kind] || 'info'}" style="width:16px;height:16px"></i><span>${esc(text)}</span>`;
-    $('#toast-container').appendChild(el);
+    container.appendChild(el);
     refreshIcons();
     setTimeout(() => {
-        el.style.transition = 'opacity 0.25s'; el.style.opacity = '0';
+        el.style.transition = 'opacity 0.25s';
+        el.style.opacity = '0';
         setTimeout(() => el.remove(), 250);
     }, 2800);
 }
 
 /* ========== MODAL ========== */
 function openModal({ title, content, onConfirm, confirmText = 'Готово', cancelText = 'Отмена', danger = false }) {
+    const root = $('#modal-root');
+    if (!root) return () => {};
     const wrap = document.createElement('div');
     wrap.className = 'modal-backdrop';
     wrap.innerHTML = `
@@ -113,7 +236,7 @@ function openModal({ title, content, onConfirm, confirmText = 'Готово', ca
                 <button class="btn ${danger ? 'btn-danger' : 'btn-primary'}" data-act="confirm">${esc(confirmText)}</button>
             </div>
         </div>`;
-    $('#modal-root').appendChild(wrap);
+    root.appendChild(wrap);
     const close = () => { wrap.style.opacity = '0'; setTimeout(() => wrap.remove(), 200); };
     wrap.addEventListener('click', e => {
         if (e.target === wrap) close();
@@ -134,6 +257,7 @@ function renderEmpty(emoji, title, subtitle, actionHtml = '') {
 
 /* ========== ROUTER ========== */
 window.addEventListener('hashchange', render);
+document.addEventListener('DOMContentLoaded', render);
 
 function render() {
     const hash = location.hash || '#/';
@@ -163,10 +287,12 @@ function applyTheme(theme) {
 
 /* ========== MAIN APP ========== */
 async function renderMainApp() {
+    const app = $('#app');
+    if (!app) return;
     if (!state.settings) await loadSettings();
-    $('#app').classList.add('with-nav');
+    app.classList.add('with-nav');
     const view = state.currentView;
-    $('#app').innerHTML = `
+    app.innerHTML = `
         <div class="screen" id="main-screen"></div>
         <nav class="bottom-nav">
             <div class="bottom-nav-inner">
@@ -177,13 +303,15 @@ async function renderMainApp() {
                     </a>`).join('')}
             </div>
         </nav>`;
-    refreshIcons();
     const target = $('#main-screen');
     const map = {
-        home: renderHome, notebook: renderNotebook, share: renderShare,
-        calendar: renderCalendar, stats: renderStats, settings: renderSettings,
+        home: renderHome,
+        notebook: renderNotebook,
+        calendar: renderCalendar,
+        stats: renderStats,
+        settings: renderSettings,
     };
-    (map[view] || renderHome)(target);
+    await (map[view] || renderHome)(target);
     refreshIcons();
 }
 
@@ -200,14 +328,16 @@ async function renderHome(root) {
     let streak = 0;
     const daySet = new Set(allMoods.map(m => dayKey(m.created_at)));
     for (let i = 0; i < 60; i++) {
-        const d = new Date(); d.setDate(d.getDate() - i);
+        const d = new Date();
+        d.setDate(d.getDate() - i);
         if (daySet.has(dayKey(d))) streak++;
         else if (i > 0) break;
     }
 
     const recent = [];
     for (let i = 6; i >= 0; i--) {
-        const d = new Date(); d.setDate(d.getDate() - i);
+        const d = new Date();
+        d.setDate(d.getDate() - i);
         const k = dayKey(d);
         const m = allMoods.find(x => dayKey(x.created_at) === k);
         recent.push({
@@ -276,7 +406,6 @@ async function renderHome(root) {
             </div>
             <i data-lucide="chevron-right" style="width:18px;height:18px;color:var(--text-muted)"></i>
         </a>`;
-    refreshIcons();
 
     if (todayMood) bindTodayMood(root, todayMood);
     else bindMoodPicker(root);
@@ -298,10 +427,7 @@ function renderMoodPicker() {
                 <textarea class="textarea" id="mood-note" rows="3" maxlength="500"
                     placeholder="Несколько слов о сегодняшнем дне..."></textarea>
             </div>
-            <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px">
-                <button class="btn btn-ghost" id="save-personal">Сохранить лично</button>
-                <button class="btn btn-primary" id="save-share">Поделиться</button>
-            </div>
+            <button class="btn btn-primary btn-full" id="save-mood">Сохранить</button>
         </div>`;
 }
 
@@ -319,7 +445,6 @@ function renderTodayMood(mood) {
             <div class="mood-result-info">
                 <div class="mood-name">${esc(info.label)}</div>
                 ${mood.note ? `<div class="mood-note">${esc(mood.note)}</div>` : ''}
-                ${mood.shared ? `<span class="chip chip-lavender" style="margin-top:4px">отправлено</span>` : ''}
             </div>
         </div>
         <div class="text-xs text-muted">Ты можешь изменить запись в любой момент</div>`;
@@ -352,39 +477,26 @@ function bindMoodPicker(root, prefill = null) {
     if (prefill) applySelection(prefill.mood);
     if (prefill?.note) $('#mood-note', form).value = prefill.note;
 
-    const saveBtn = $('#save-personal', form);
-    const shareBtn = $('#save-share', form);
-    const isEdit = !!prefill?.id;
-
-    saveBtn.textContent = isEdit ? 'Обновить' : 'Сохранить лично';
-    shareBtn.textContent = isEdit ? 'Обновить и поделиться' : 'Поделиться';
-
-    saveBtn.addEventListener('click', () => submitMood(selected, false, prefill?.id));
-    shareBtn.addEventListener('click', () => {
-        openModal({
-            title: isEdit ? 'Обновить и поделиться?' : 'Поделиться настроением?',
-            content: `<p class="text-sm text-muted">Это сообщение уйдёт только по твоему желанию. Ничего личного не отправляется автоматически.</p>`,
-            confirmText: 'Отправить',
-            onConfirm: close => { close(); submitMood(selected, true, prefill?.id); },
-        });
-    });
+    const saveBtn = $('#save-mood', form);
+    saveBtn.textContent = prefill?.id ? 'Обновить' : 'Сохранить';
+    saveBtn.addEventListener('click', () => submitMood(selected, prefill?.id));
 }
 
-async function submitMood(mood, shared, existingId = null) {
+async function submitMood(mood, existingId = null) {
     if (!mood) return;
     const note = $('#mood-note')?.value.trim() || '';
     try {
         if (existingId) {
             await api(`/api/moods/${existingId}`, {
-                method: 'PUT', body: JSON.stringify({ mood, note, shared }),
+                method: 'PUT', body: JSON.stringify({ mood, note }),
             });
         } else {
             await api('/api/moods', {
-                method: 'POST', body: JSON.stringify({ mood, note, shared }),
+                method: 'POST', body: JSON.stringify({ mood, note }),
             });
         }
         haptic(20);
-        toast(shared ? 'Отправлено 💌' : 'Сохранено 💜');
+        toast('Сохранено 💜');
         await renderHome($('#main-screen'));
         refreshIcons();
     } catch (e) {
@@ -427,7 +539,6 @@ async function renderNotebook(root) {
         <button class="fab" id="nb-add" title="Новая запись">
             <i data-lucide="plus" style="width:24px;height:24px"></i>
         </button>`;
-    refreshIcons();
 
     const search = $('#nb-search', root);
     const clear = $('#nb-clear', root);
@@ -464,7 +575,7 @@ async function renderNotebook(root) {
         list.innerHTML = `<div class="stagger">${filtered.map(e => `
             <div class="list-item" data-id="${e.id}">
                 <div class="item-content">
-                    <div class="item-date">${fmtDate(e.created_at, true)}${e.updated_at !== e.created_at ? ' · изм.' : ''}</div>
+                    <div class="item-date">${fmtDate(e.created_at, true)}${e.updated_at && e.updated_at !== e.created_at ? ' · изм.' : ''}</div>
                     ${e.title ? `<div class="item-title">${highlight(e.title, q)}</div>` : ''}
                     <div class="item-text">${highlight(e.content, q)}</div>
                 </div>
@@ -482,17 +593,18 @@ async function renderNotebook(root) {
         $$('.list-item', list).forEach(item => {
             const id = Number(item.dataset.id);
             const entry = entries.find(e => e.id === id);
+            if (!entry) return;
             item.querySelector('[data-act="edit"]')?.addEventListener('click', () => openEditEntry(entry));
             item.querySelector('[data-act="delete"]')?.addEventListener('click', () => deleteEntry(entry));
         });
     };
 
     const openNewEntry = () => {
-        openEntryModal(null, async () => { await renderNotebook(root); });
+        openEntryModal(null, async () => { await renderNotebook(root); refreshIcons(); });
     };
 
     const openEditEntry = entry => {
-        openEntryModal(entry, async () => { await renderNotebook(root); });
+        openEntryModal(entry, async () => { await renderNotebook(root); refreshIcons(); });
     };
 
     const deleteEntry = entry => {
@@ -506,7 +618,8 @@ async function renderNotebook(root) {
                     close();
                     toast('Удалено');
                     haptic(10);
-                    entries.splice(entries.indexOf(entry), 1);
+                    const idx = entries.findIndex(e => e.id === entry.id);
+                    if (idx !== -1) entries.splice(idx, 1);
                     renderList();
                 } catch (e) { toast(e.message, 'err'); }
             },
@@ -526,6 +639,8 @@ async function renderNotebook(root) {
 }
 
 function openEntryModal(entry, onDone) {
+    const modalRoot = $('#modal-root');
+    if (!modalRoot) return;
     const isEdit = !!entry;
     const draftKey = 'dm_notebook_draft';
     let draft = { title: '', content: '' };
@@ -553,7 +668,7 @@ function openEntryModal(entry, onDone) {
                 <button class="btn btn-primary" data-act="save">Сохранить</button>
             </div>
         </div>`;
-    $('#modal-root').appendChild(wrap);
+    modalRoot.appendChild(wrap);
     refreshIcons();
 
     const titleEl = $('#nb-title', wrap);
@@ -590,107 +705,21 @@ function openEntryModal(entry, onDone) {
                     close();
                     toast('Сохранено');
                     haptic(20);
-                    onDone?.();
+                    await onDone?.();
                 } catch (e) { toast(e.message, 'err'); }
             })();
         }
     });
 }
 
-/* ========== SHARE ========== */
-async function renderShare(root) {
-    const history = await api('/api/shared').catch(() => []);
-    const templates = ['Привет 💜 Думаю о тебе', 'Хорошего дня ☀️', 'Скучаю 🌸', 'Спасибо, что ты рядом', 'Обнимаю 🤍'];
-    const tgOff = state.settings?.telegram_enabled === false;
-
-    root.innerHTML = `
-        <div class="page-header">
-            <div>
-                <h1>Поделиться</h1>
-                <div class="greeting">Только то, что ты выберешь сама</div>
-            </div>
-        </div>
-
-        ${tgOff ? `
-            <div class="card mb-4" style="background:var(--pink-soft);border-color:var(--pink)">
-                Telegram отвязан в настройках — отправка недоступна.
-            </div>` : ''}
-
-        <div class="card-elevated mb-4">
-            <div class="flex items-center gap-2 text-xs text-muted mb-3" style="font-weight:600;text-transform:uppercase;letter-spacing:0.04em">
-                <i data-lucide="sparkles" style="width:14px;height:14px"></i> Быстрые шаблоны
-            </div>
-            <div style="display:flex;flex-wrap:wrap;gap:6px;margin-bottom:14px">
-                ${templates.map(t => `<button class="chip chip-muted template-btn" data-text="${esc(t)}">${esc(t)}</button>`).join('')}
-            </div>
-            <div class="field">
-                <label class="label">Сообщение</label>
-                <textarea class="textarea" id="share-text" rows="5" maxlength="2000"
-                    placeholder="Напиши что-нибудь приятное или просто расскажи о дне..."></textarea>
-            </div>
-            <button class="btn btn-primary btn-full" id="share-send" ${tgOff ? 'disabled' : ''}>
-                <i data-lucide="send" style="width:16px;height:16px"></i> Отправить
-            </button>
-        </div>
-
-        <div class="mb-3" style="display:flex;align-items:center;gap:8px">
-            <i data-lucide="history" style="width:16px;height:16px;color:var(--text-muted)"></i>
-            <div class="text-sm text-muted" style="font-weight:600">История</div>
-        </div>
-
-        ${history.length === 0
-            ? renderEmpty('💌', 'Пока ничего не отправлялось', 'Здесь появится история того, чем ты поделилась')
-            : `<div class="stagger">${history.map(h => `
-                <div class="list-item">
-                    <div class="item-content">
-                        <div class="item-date">${fmtDate(h.created_at, true)} · ${esc(h.type)}</div>
-                        <div class="item-text">${esc(h.content)}</div>
-                    </div>
-                </div>`).join('')}</div>`}`;
-    refreshIcons();
-
-    const textEl = $('#share-text', root);
-    $$('.template-btn', root).forEach(b => b.addEventListener('click', () => {
-        textEl.value = b.dataset.text;
-        haptic(10);
-        textEl.focus();
-    }));
-
-    $('#share-send', root)?.addEventListener('click', () => {
-        const text = textEl.value.trim();
-        if (!text) return;
-        openModal({
-            title: 'Отправить сообщение?',
-            content: `<p class="text-sm text-muted mb-3">Оно уйдёт только этому человеку. Уверена?</p>
-                <div style="background:var(--muted);border-radius:12px;padding:12px;font-size:13px;word-break:break-word">${esc(text)}</div>`,
-            confirmText: 'Отправить',
-            onConfirm: async close => {
-                close();
-                try {
-                    await api('/api/shared', {
-                        method: 'POST',
-                        body: JSON.stringify({ type: 'message', content: text }),
-                    });
-                    haptic(20);
-                    toast('Отправлено 💌');
-                    await renderShare(root);
-                } catch (e) {
-                    toast(e.message, 'err');
-                    haptic([10, 40, 10]);
-                }
-            },
-        });
-    });
-}
-
 /* ========== CALENDAR ========== */
 async function renderCalendar(root) {
     const cursor = state.calendarMonth;
-    const monthStart = new Date(cursor.getFullYear(), cursor.getMonth(), 1);
-    const monthEnd = new Date(cursor.getFullYear(), cursor.getMonth() + 1, 0);
+    const monthStart = new Date(cursor.getFullYear(), cursor.getMonth(), 1, 0, 0, 0, 0);
+    const monthEnd = new Date(cursor.getFullYear(), cursor.getMonth() + 1, 0, 23, 59, 59, 999);
 
     const fromIso = monthStart.toISOString();
-    const toIso = new Date(monthEnd.getTime() + 86400000).toISOString();
+    const toIso = monthEnd.toISOString();
 
     const moods = await api(`/api/moods?from_=${encodeURIComponent(fromIso)}&to=${encodeURIComponent(toIso)}`).catch(() => []);
     const byDay = {};
@@ -702,7 +731,7 @@ async function renderCalendar(root) {
 
     const monthName = cursor.toLocaleDateString('ru-RU', { month: 'long', year: 'numeric' });
     const firstWeekday = (monthStart.getDay() + 6) % 7;
-    const totalDays = monthEnd.getDate();
+    const totalDays = new Date(cursor.getFullYear(), cursor.getMonth() + 1, 0).getDate();
     const cells = [];
 
     const prevMonthEnd = new Date(cursor.getFullYear(), cursor.getMonth(), 0);
@@ -716,7 +745,8 @@ async function renderCalendar(root) {
     }
     while (cells.length % 7 !== 0) {
         const last = cells[cells.length - 1].date;
-        const d = new Date(last); d.setDate(d.getDate() + 1);
+        const d = new Date(last);
+        d.setDate(d.getDate() + 1);
         cells.push({ date: d, out: true });
     }
 
@@ -732,7 +762,7 @@ async function renderCalendar(root) {
         <div class="card-elevated mb-4">
             <div class="calendar-header">
                 <button class="cal-nav-btn" id="cal-prev"><i data-lucide="chevron-left" style="width:20px;height:20px"></i></button>
-                <h2>${monthName}</h2>
+                <h2>${esc(monthName)}</h2>
                 <button class="cal-nav-btn" id="cal-next"><i data-lucide="chevron-right" style="width:20px;height:20px"></i></button>
             </div>
 
@@ -753,69 +783,68 @@ async function renderCalendar(root) {
                                 style="${info ? `background:${info.color}55` : ''}">
                         <span>${c.date.getDate()}</span>
                         ${info ? `<span class="cal-emoji">${info.emoji}</span>` : ''}
-                        ${first?.shared ? `<span class="shared-dot"></span>` : ''}
                     </button>`;
                 }).join('')}
             </div>
 
             <div class="calendar-legend">
-                <div class="legend-item"><span class="legend-dot" style="background:var(--lavender)"></span> отправлено</div>
-                <div class="legend-item"><span class="legend-dot" style="background:${moodInfo('хорошо').color}"></span> настроение</div>
+                <div class="legend-item"><span class="legend-dot" style="background:var(--accent)"></span> сегодня</div>
             </div>
         </div>
 
         ${selLabel ? `
-        <div class="card-elevated mb-4">
-            <h2 style="font-size:15px;margin-bottom:12px">${esc(selLabel)}</h2>
+        <div class="card">
+            <div style="font-weight:600;margin-bottom:10px">${esc(selLabel)}</div>
             ${selMoods.length === 0
-                ? `<div class="text-sm text-muted">Записей настроения за этот день нет.</div>`
-                : selMoods.map(m => {
+                ? `<div class="text-sm text-muted">Записей настроения за этот день нет</div>`
+                : `<div class="stagger">${selMoods.map(m => {
                     const info = moodInfo(m.mood);
-                    return `<div class="mood-result" style="background:${info.color}40;margin-bottom:8px">
-                        <div class="mood-result-emoji">${info.emoji}</div>
-                        <div class="mood-result-info">
-                            <div class="mood-name">${esc(info.label)}</div>
-                            ${m.note ? `<div class="mood-note">${esc(m.note)}</div>` : ''}
+                    return `<div class="list-item">
+                        <div class="item-content">
+                            <div class="item-title">${info.emoji} ${esc(info.label)}</div>
+                            ${m.note ? `<div class="item-text">${esc(m.note)}</div>` : ''}
                         </div>
                     </div>`;
-                }).join('')}
+                }).join('')}</div>`}
         </div>` : ''}`;
-    refreshIcons();
 
-    $('#cal-prev', root)?.addEventListener('click', () => {
+    $('#cal-prev', root)?.addEventListener('click', async () => {
         state.calendarMonth = new Date(cursor.getFullYear(), cursor.getMonth() - 1, 1);
-        renderCalendar(root);
+        await renderCalendar(root);
+        refreshIcons();
     });
-    $('#cal-next', root)?.addEventListener('click', () => {
+    $('#cal-next', root)?.addEventListener('click', async () => {
         state.calendarMonth = new Date(cursor.getFullYear(), cursor.getMonth() + 1, 1);
-        renderCalendar(root);
+        await renderCalendar(root);
+        refreshIcons();
     });
     $$('.cal-day', root).forEach(btn => {
-        btn.addEventListener('click', () => {
+        btn.addEventListener('click', async () => {
             state.selectedCalendarDay = new Date(btn.dataset.ts);
-            renderCalendar(root);
+            await renderCalendar(root);
+            refreshIcons();
         });
     });
 }
 
 /* ========== STATS ========== */
 async function renderStats(root) {
-    const range = state.statsRange || 7;
     const allMoods = await api('/api/moods').catch(() => []);
-    const since = new Date();
-    since.setDate(since.getDate() - (range - 1));
-    since.setHours(0, 0, 0, 0);
+    const range = state.statsRange || 7;
+    const cutoff = new Date();
+    cutoff.setDate(cutoff.getDate() - range);
+    cutoff.setHours(0, 0, 0, 0);
 
-    const filtered = allMoods.filter(m => new Date(m.created_at) >= since);
+    const items = allMoods.filter(m => new Date(m.created_at).getTime() >= cutoff.getTime());
     const counts = {};
     MOODS.forEach(m => { counts[m.key] = 0; });
-    filtered.forEach(m => {
+    items.forEach(m => {
         if (counts[m.mood] !== undefined) counts[m.mood]++;
     });
 
-    const total = filtered.length;
+    const total = items.length;
     const avgScore = total
-        ? (filtered.reduce((acc, m) => acc + moodInfo(m.mood).score, 0) / total).toFixed(1)
+        ? (items.reduce((sum, m) => sum + moodInfo(m.mood).score, 0) / total).toFixed(1)
         : '—';
 
     root.innerHTML = `
@@ -823,48 +852,46 @@ async function renderStats(root) {
 
         <div class="flex gap-2 mb-4">
             ${[7, 14, 30].map(d => `
-                <button class="chip ${range === d ? 'chip-lavender' : 'chip-muted'} stats-range-btn" data-days="${d}">
-                    ${d} дней
-                </button>`).join('')}
+                <button class="btn ${range === d ? 'btn-primary' : 'btn-ghost'} range-btn" data-days="${d}">${d} дней</button>
+            `).join('')}
         </div>
 
         <div class="card-elevated mb-4">
-            <div class="text-xs text-muted" style="font-weight:600;text-transform:uppercase;letter-spacing:0.04em">Средний балл</div>
-            <div style="font-size:28px;font-weight:700;margin-top:4px">${avgScore} <span class="text-xs text-muted">/ 5</span></div>
-            <div class="text-xs text-muted mt-1">Записей за период: ${total}</div>
+            <div class="text-xs text-muted mb-1">Всего отметок</div>
+            <div style="font-size:24px;font-weight:700">${total}</div>
+            <div class="text-xs text-muted mt-2">Средний балл настроения: <b>${avgScore}</b> / 5</div>
         </div>
 
-        <div class="card-elevated">
-            <h2 style="font-size:15px;margin-bottom:14px">Распределение настроений</h2>
+        <div class="card">
             ${total === 0
-                ? renderEmpty('📊', 'Нет данных за этот период', 'Отметь настроение на вкладке «Сегодня»')
+                ? renderEmpty('📊', 'Пока нет данных', 'Отмечай настроение на главной, чтобы видеть статистику')
                 : MOODS.map(m => {
-                    const c = counts[m.key] || 0;
-                    const pct = total ? Math.round((c / total) * 100) : 0;
-                    return `<div style="margin-bottom:12px">
-                        <div class="flex justify-between text-xs mb-1">
+                    const c = counts[m.key];
+                    const pct = Math.round((c / total) * 100);
+                    return `<div class="mb-3">
+                        <div class="flex justify-between text-sm mb-1">
                             <span>${m.emoji} ${esc(m.label)}</span>
                             <span class="text-muted">${c} (${pct}%)</span>
                         </div>
                         <div style="height:8px;border-radius:999px;background:var(--muted);overflow:hidden">
-                            <div style="height:100%;width:${pct}%;background:${m.color};border-radius:999px"></div>
+                            <div style="width:${pct}%;height:100%;background:${m.color}"></div>
                         </div>
                     </div>`;
                 }).join('')}
         </div>`;
-    refreshIcons();
 
-    $$('.stats-range-btn', root).forEach(btn => {
-        btn.addEventListener('click', () => {
+    $$('.range-btn', root).forEach(btn => {
+        btn.addEventListener('click', async () => {
             state.statsRange = Number(btn.dataset.days);
-            renderStats(root);
+            await renderStats(root);
+            refreshIcons();
         });
     });
 }
 
 /* ========== SETTINGS ========== */
 async function renderSettings(root) {
-    const s = state.settings || DEFAULT_SETTINGS;
+    const s = { ...DEFAULT_SETTINGS, ...(state.settings || {}) };
 
     root.innerHTML = `
         <div class="page-header"><div><h1>Настройки</h1></div></div>
@@ -874,79 +901,64 @@ async function renderSettings(root) {
                 <label class="label">Имя</label>
                 <input class="input" id="set-name" maxlength="50" placeholder="Как к тебе обращаться?" value="${esc(s.name)}">
             </div>
+
             <div class="field">
                 <label class="label">Тема оформления</label>
                 <div class="flex gap-2">
-                    <button class="btn ${s.theme === 'light' ? 'btn-primary' : 'btn-ghost'}" id="theme-light">Светлая</button>
-                    <button class="btn ${s.theme === 'dark' ? 'btn-primary' : 'btn-ghost'}" id="theme-dark">Тёмная</button>
+                    <button class="btn ${s.theme === 'light' ? 'btn-primary' : 'btn-ghost'} theme-btn" data-theme="light">Светлая</button>
+                    <button class="btn ${s.theme === 'dark' ? 'btn-primary' : 'btn-ghost'} theme-btn" data-theme="dark">Тёмная</button>
                 </div>
             </div>
-            <button class="btn btn-primary btn-full mt-3" id="save-settings">Сохранить настройки</button>
+
+            <button class="btn btn-primary btn-full" id="set-save">Сохранить настройки</button>
         </div>
 
-        <div class="card mb-4">
-            <div class="text-xs text-muted mb-2" style="font-weight:600;text-transform:uppercase;letter-spacing:0.04em">Аккаунт и данные</div>
-            <button class="btn btn-danger btn-full" id="wipe-data">Очистить все данные</button>
+        <div class="card">
+            <div style="font-weight:600;margin-bottom:6px">Хранение данных</div>
+            <p class="text-xs text-muted mb-3">Все записи хранятся локально в этом браузере.</p>
+            <button class="btn btn-ghost" id="set-reset" style="color:var(--danger,#c93b3b)">Очистить все данные</button>
         </div>`;
-    refreshIcons();
 
     let chosenTheme = s.theme || 'light';
-
-    $('#theme-light', root)?.addEventListener('click', () => {
-        chosenTheme = 'light';
-        applyTheme(chosenTheme);
-        $('#theme-light', root).className = 'btn btn-primary';
-        $('#theme-dark', root).className = 'btn btn-ghost';
-    });
-
-    $('#theme-dark', root)?.addEventListener('click', () => {
-        chosenTheme = 'dark';
-        applyTheme(chosenTheme);
-        $('#theme-dark', root).className = 'btn btn-primary';
-        $('#theme-light', root).className = 'btn btn-ghost';
-    });
-
-    $('#save-settings', root)?.addEventListener('click', async () => {
-        const name = $('#set-name', root).value.trim().slice(0, 50);
-        try {
-            await api('/api/settings', {
-                method: 'PUT',
-                body: JSON.stringify({ name, theme: chosenTheme }),
+    $$('.theme-btn', root).forEach(btn => {
+        btn.addEventListener('click', () => {
+            chosenTheme = btn.dataset.theme;
+            applyTheme(chosenTheme);
+            $$('.theme-btn', root).forEach(b => {
+                b.className = `btn ${b.dataset.theme === chosenTheme ? 'btn-primary' : 'btn-ghost'} theme-btn`;
             });
-            await loadSettings();
-            toast('Настройки сохранены');
-            haptic(15);
-        } catch (e) {
-            toast(e.message, 'err');
-        }
+        });
     });
 
-    $('#wipe-data', root)?.addEventListener('click', () => {
+    $('#set-save', root)?.addEventListener('click', async () => {
+        const updated = {
+            ...s,
+            name: $('#set-name', root).value.trim(),
+            theme: chosenTheme,
+        };
+        state.settings = await api('/api/settings', {
+            method: 'PUT',
+            body: JSON.stringify(updated),
+        });
+        applyTheme(state.settings.theme);
+        toast('Настройки сохранены');
+        haptic(15);
+    });
+
+    $('#set-reset', root)?.addEventListener('click', () => {
         openModal({
             title: 'Очистить все данные?',
-            content: `<p class="text-sm text-muted">Удалятся все настроения, заметки блокнота, история и настройки.</p>`,
+            content: `<p class="text-sm text-muted">Все записи настроений и блокнота будут удалены из этого браузера.</p>`,
             confirmText: 'Очистить',
             danger: true,
-            onConfirm: async close => {
-                try {
-                    await api('/api/account', { method: 'DELETE' });
-                    state.settings = null;
-                    close();
-                    toast('Данные очищены');
-                    await renderMainApp();
-                } catch (e) {
-                    toast(e.message, 'err');
-                }
+            onConfirm: close => {
+                localStorage.removeItem(STORAGE_KEY);
+                state.settings = { ...DEFAULT_SETTINGS };
+                applyTheme(state.settings.theme);
+                close();
+                toast('Данные очищены');
+                renderMainApp();
             },
         });
     });
 }
-
-/* ========== INIT ========== */
-async function init() {
-    await loadSettings();
-    render();
-    refreshIcons();
-}
-
-init();
